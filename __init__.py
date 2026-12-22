@@ -533,25 +533,12 @@ def getProgressForToday():
 def getCurrentTimeAsTimestamp():
     return round(time.time()*1000)
 
-def getYesterdaysTimestamp():
-    rollover = mw.col.get_preferences().scheduling.rollover
-    todayDate = date.today() - timedelta(days=1)
-    return unix_time_millis(datetime.datetime.combine(todayDate, datetime.datetime.min.time())) + rollover * 3600000
-
-def getTomorrowsTimestamp():
-    rollover = mw.col.get_preferences().scheduling.rollover
-    todayDate = date.today() - timedelta(days=-1)
-    return unix_time_millis(datetime.datetime.combine(todayDate, datetime.datetime.min.time())) + rollover * 3600000
-
-def getTodaysTimestamp():
-    rollover = mw.col.get_preferences().scheduling.rollover
-    todayDate = date.today()
-    return unix_time_millis(datetime.datetime.combine(todayDate, datetime.datetime.min.time())) + rollover * 3600000
-
 def getNextTimestamp():
-    todaysTimestamp = getTodaysTimestamp()
-    if(getCurrentTimeAsTimestamp() < todaysTimestamp): return todaysTimestamp
-    else: return getTomorrowsTimestamp()
+    return mw.col.sched.day_cutoff * 1000
+
+def getDayBoundary(daysBack):
+    nextDay = datetime.datetime.fromtimestamp(mw.col.sched.day_cutoff)
+    return int((nextDay - timedelta(days=daysBack)).timestamp() * 1000)
 
 from aqt.operations import CollectionOp
 from anki.collection import OpChanges
@@ -559,14 +546,18 @@ from anki.collection import OpChanges
 DAY_IN_MS = 86400000
 
 def getDaysToSave(lastSavedDay, firstReview):
-    oldestDay = firstReview if lastSavedDay is None else lastSavedDay
-    days = [getNextTimestamp()]
-    while days[-1] > oldestDay:
-        days.append(days[-1] - DAY_IN_MS)
-    return days
+    nextDay = getNextTimestamp()
+    if lastSavedDay is None:
+        days = [nextDay]
+        while days[-1] > firstReview:
+            days.append(getDayBoundary(len(days)))
+        return days
+    numberOfDays = max(0, round((nextDay - lastSavedDay) / DAY_IN_MS))
+    return [getDayBoundary(i) for i in range(numberOfDays + 1)]
 
 def generateData(daysToSave, progressBarWindow=None)-> CollectionOp[OpChanges]:
 
+    mw.col.db.execute("DELETE FROM betterProgress WHERE day > ?", daysToSave[-1] - DAY_IN_MS // 2)
     for i, day in enumerate(daysToSave):
         saveIntervals(day)
         if(progressBarWindow): aqt.mw.taskman.run_on_main(
