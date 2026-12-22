@@ -40,8 +40,6 @@ def myfunc2(web: AnkiWebView):
     lastTimestampInBetterProgress = mw.col.db.execute("""
         SELECT MAX(day) FROM betterProgress
     """)
-    numberOfDaysToUpdate = 0
-    replace = 0
     firstReviewDateTimestamp = mw.col.db.execute(""" 
     SELECT MIN(id) FROM revlog
     """)
@@ -59,22 +57,14 @@ def myfunc2(web: AnkiWebView):
        
     if(lastTimestampInBetterProgress[0][0] is None):
         showDialog(23)
-        progressBar = PopUpProgressB()
-        numberOfDaysToUpdate = daysSinceFirstReview + 1
-    elif(lastTimestampInBetterProgress[0][0] != getNextTimestamp()):
-        progressBar = PopUpProgressB()
-        numberOfDaysToUpdate = (getNextTimestamp() - lastTimestampInBetterProgress[0][0]) / 86400000 
-    elif(lastTimestampInBetterProgress[0][0] == getNextTimestamp()):
-        replace = 1
-    isDataGenerated = True
+    daysToSave = getDaysToSave(lastTimestampInBetterProgress[0][0], firstReviewDateTimestampFloat)
     if(load):
-        rollover = mw.col.get_preferences().scheduling.rollover
-        if(replace == 0):
-            isDataGenerated = False
-            generateDataWithProgress(numberOfDaysToUpdate, progressBar)
+        if(len(daysToSave) > 1):
+            progressBar = PopUpProgressB()
+            generateDataWithProgress(daysToSave, progressBar)
         else:
-            updateLastEntry()  
-        if(isDataGenerated): LoadGraph(web)
+            generateData(daysToSave)
+            LoadGraph(web)
 def LoadGraph(web: AnkiWebView):                 
     progressToday = getProgressForToday()
 
@@ -543,52 +533,47 @@ def getProgressForToday():
 def getCurrentTimeAsTimestamp():
     return round(time.time()*1000)
 
-def getYesterdaysTimestamp():
-    rollover = mw.col.get_preferences().scheduling.rollover
-    todayDate = date.today() - timedelta(days=1)
-    return unix_time_millis(datetime.datetime.combine(todayDate, datetime.datetime.min.time())) + rollover * 3600000
-
-def getTomorrowsTimestamp():
-    rollover = mw.col.get_preferences().scheduling.rollover
-    todayDate = date.today() - timedelta(days=-1)
-    return unix_time_millis(datetime.datetime.combine(todayDate, datetime.datetime.min.time())) + rollover * 3600000
-
-def getTodaysTimestamp():
-    rollover = mw.col.get_preferences().scheduling.rollover
-    todayDate = date.today()
-    return unix_time_millis(datetime.datetime.combine(todayDate, datetime.datetime.min.time())) + rollover * 3600000
-
 def getNextTimestamp():
-    todaysTimestamp = getTodaysTimestamp()
-    if(getCurrentTimeAsTimestamp() < todaysTimestamp): return todaysTimestamp
-    else: return getTomorrowsTimestamp()
+    return mw.col.sched.day_cutoff * 1000
+
+def getDayBoundary(daysBack):
+    nextDay = datetime.datetime.fromtimestamp(mw.col.sched.day_cutoff)
+    return int((nextDay - timedelta(days=daysBack)).timestamp() * 1000)
 
 from aqt.operations import CollectionOp
 from anki.collection import OpChanges
 
-def generateData(numberOfDaysToGenerate, progressBarWindow)-> CollectionOp[OpChanges]:
+DAY_IN_MS = 86400000
 
-    rollover = mw.col.get_preferences().scheduling.rollover
-    startDay = -1
-    if(getCurrentTimeAsTimestamp() < getTodaysTimestamp()): startDay = 0
-    for i in range(startDay, int(numberOfDaysToGenerate)):
-        dateForStats = date.today() - timedelta(days=i)
-        dayInMS = unix_time_millis(datetime.datetime.combine(dateForStats, datetime.datetime.min.time())) + rollover * 3600000
-        saveIntervals(dayInMS)
-        if(i != int(numberOfDaysToGenerate)): aqt.mw.taskman.run_on_main(
-            lambda: progressBarWindow.on_count_changed(i)
+def getDaysToSave(lastSavedDay, firstReview):
+    nextDay = getNextTimestamp()
+    if lastSavedDay is None:
+        days = [nextDay]
+        while days[-1] > firstReview:
+            days.append(getDayBoundary(len(days)))
+        return days
+    numberOfDays = max(0, round((nextDay - lastSavedDay) / DAY_IN_MS))
+    return [getDayBoundary(i) for i in range(numberOfDays + 1)]
+
+def generateData(daysToSave, progressBarWindow=None)-> CollectionOp[OpChanges]:
+
+    mw.col.db.execute("DELETE FROM betterProgress WHERE day > ?", daysToSave[-1] - DAY_IN_MS // 2)
+    for i, day in enumerate(daysToSave):
+        saveIntervals(day)
+        if(progressBarWindow): aqt.mw.taskman.run_on_main(
+            lambda i=i: progressBarWindow.on_count_changed(i)
     )
     #aqt.mw.taskman.run_on_main(
             #lambda: LoadGraph(web))
     
 
-def generateDataWithProgress(numberOfDaysToGenerate, progressBarWindow):
+def generateDataWithProgress(daysToSave, progressBarWindow):
     op = QueryOp(
         # the active window (main window in this case)
         parent=mw,
         # the operation is passed the collection for convenience; you can
         # ignore it if you wish
-        op=lambda col: generateData(numberOfDaysToGenerate, progressBarWindow),
+        op=lambda col: generateData(daysToSave, progressBarWindow),
         # this function will be called if op completes successfully,
         # and it is given the return value of the op
         success=on_success,
@@ -624,18 +609,6 @@ def getDataForAllDays():
     )
     ORDER BY day ASC
     """)
-def updateLastEntry():
-    mw.col.db.execute("""
-        DELETE FROM betterProgress
-        WHERE day in
-        (
-        SELECT day FROM betterProgress ORDER BY day DESC LIMIT 1
-        )
-    """)
-    saveIntervals(getNextTimestamp())
-
-
-
 def saveIntervals(day):
     mw.col.db.execute(""" 
 WITH filtered_logs AS (
@@ -650,7 +623,7 @@ WITH filtered_logs AS (
     FROM revlog
     WHERE id < """ + str(day) + """
 )
-INSERT INTO betterProgress
+INSERT OR REPLACE INTO betterProgress
 SELECT
     """ + str(day) + """ AS day,
     COUNT(CASE WHEN ivl <= 3 THEN id END) AS interval7,
